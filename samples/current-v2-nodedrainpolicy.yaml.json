@@ -1,0 +1,17 @@
+{
+  "apiVersion": "drain.platform.example.com/v2",
+  "kind": "NodeDrainPolicy",
+  "metadata": {
+    "name": "drain-pool-edge",
+    "labels": {"sample": "current"}
+  },
+  "spec": {
+    "nodeSelector": {"pool": "edge"},
+    "drainConfig": {
+      "maxWaitSeconds": 120,
+      "gracePeriodSeconds": 30,
+      "forceAfterGrace": false
+    },
+    "evictPVCs": true
+  }
+}

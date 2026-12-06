@@ -1,0 +1,22 @@
+services:
+  drain-api:
+    build: .
+    image: drain-crd-migration:latest
+    container_name: drain-crd-migration
+    ports:
+      - "8000:8000"
+    environment:
+      DRAIN_DB_PATH: /data/drain.db
+      MIGRATION_BATCH_SIZE: "2"
+      MIGRATION_INTERVAL: "0.5"
+      MIGRATION_AUTOSTART: "1"
+    volumes:
+      - drain-data:/data
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/healthz')"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+volumes:
+  drain-data:

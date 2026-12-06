@@ -1,0 +1,8 @@
+.venv
+.venv-test
+.bootstrap
+data
+**/__pycache__
+*.pyc
+.pytest_cache
+.git
