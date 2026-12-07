@@ -30,6 +30,27 @@ class LegacyPoliciesRemainingError(Exception):
         super().__init__(f"{len(names)} legacy policy(ies) remain: {names}")
 
 
+class NodeNotFoundError(Exception):
+    pass
+
+
+class NodeExistsError(Exception):
+    pass
+
+
+class PolicyAmbiguityError(Exception):
+    """One or more nodes have tied top-count policies.
+
+    ``nodes`` lists each affected node together with the policy names that
+    share the highest selector-condition count for that node.  The whole write
+    is rolled back when this is raised, so none of the requested changes apply.
+    """
+
+    def __init__(self, nodes: list[dict]):
+        self.nodes = nodes
+        super().__init__(f"ambiguous node/policy match: {nodes}")
+
+
 # --------------------------------------------------------------------------- #
 # Reads
 # --------------------------------------------------------------------------- #
@@ -83,6 +104,148 @@ def decommission_status(conn) -> dict[str, Any]:
 
 
 # --------------------------------------------------------------------------- #
+# Nodes: registry and unique effective-policy resolution
+# --------------------------------------------------------------------------- #
+
+def get_node(conn, name: str) -> dict[str, Any]:
+    row = conn.execute("SELECT * FROM nodes WHERE name = ?", (name,)).fetchone()
+    if row is None:
+        raise NodeNotFoundError(name)
+    return db.row_to_node(row)
+
+
+def list_nodes(conn) -> list[dict[str, Any]]:
+    rows = conn.execute("SELECT * FROM nodes ORDER BY name").fetchall()
+    return [db.row_to_node(r) for r in rows]
+
+
+def create_node(conn, name: str, labels: dict[str, str]) -> dict[str, Any]:
+    if conn.execute("SELECT 1 FROM nodes WHERE name = ?", (name,)).fetchone():
+        raise NodeExistsError(name)
+    now = db.utc_now()
+    conn.execute(
+        "INSERT INTO nodes (name, labels_json, generation, created_at, updated_at) "
+        "VALUES (?, ?, 1, ?, ?)",
+        (name, __dumps(dict(labels)), now, now),
+    )
+    _assert_no_ambiguity(conn, {name})
+    return get_node(conn, name)
+
+
+def update_node_labels(conn, name: str, labels: dict[str, str]) -> dict[str, Any]:
+    if conn.execute("SELECT 1 FROM nodes WHERE name = ?", (name,)).fetchone() is None:
+        raise NodeNotFoundError(name)
+    conn.execute(
+        "UPDATE nodes SET labels_json = ?, generation = generation + 1, "
+        "updated_at = ? WHERE name = ?",
+        (__dumps(dict(labels)), db.utc_now(), name),
+    )
+    _assert_no_ambiguity(conn, {name})
+    return get_node(conn, name)
+
+
+def _policy_candidates(conn) -> list[dict[str, Any]]:
+    """Every policy with its selector and condition count."""
+    rows = conn.execute(
+        "SELECT name, spec_json FROM policies ORDER BY name"
+    ).fetchall()
+    candidates: list[dict[str, Any]] = []
+    for row in rows:
+        spec = __loads(row["spec_json"])
+        selector = normalizer.selector_of(spec)
+        candidates.append(
+            {
+                "name": row["name"],
+                "spec": spec,
+                "selector": selector,
+                "condition_count": len(selector),
+            }
+        )
+    return candidates
+
+
+def _matching_candidates(node: dict[str, Any],
+                         candidates: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [
+        c for c in candidates
+        if normalizer.selector_matches(c["selector"], node["labels"])
+    ]
+
+
+def _ambiguity_for_node(node: dict[str, Any],
+                        candidates: list[dict[str, Any]]) -> Optional[dict[str, Any]]:
+    """Return a tied-at-top description, or None when the node is unambiguous.
+
+    A node with no matching policy is not ambiguous.  Among matching policies
+    the ones carrying the most selector conditions are "first place"; two or
+    more of them means the controller could not pick a unique policy.
+    """
+    matches = _matching_candidates(node, candidates)
+    if not matches:
+        return None
+    top = max(c["condition_count"] for c in matches)
+    tied = sorted(c["name"] for c in matches if c["condition_count"] == top)
+    if len(tied) > 1:
+        return {"node": node["name"], "policies": tied, "match_count": top}
+    return None
+
+
+def _assert_no_ambiguity(conn, node_names: Optional[set[str]] = None) -> None:
+    """Reject if any inspected node has two policies tied at the top count.
+
+    Called inside the write transaction right after the proposed change has
+    been applied, so a raise rolls the *whole* write back.
+    """
+    nodes = list_nodes(conn)
+    if node_names is not None:
+        nodes = [n for n in nodes if n["name"] in node_names]
+    candidates = _policy_candidates(conn)
+    ambiguous = []
+    for node in nodes:
+        found = _ambiguity_for_node(node, candidates)
+        if found is not None:
+            ambiguous.append(found)
+    if ambiguous:
+        raise PolicyAmbiguityError(ambiguous)
+
+
+def resolve_effective_policy(conn, node_name: str) -> dict[str, Any]:
+    """Resolve a registered node name to its single winning policy.
+
+    Returns ``matched=false`` + a reason when nothing selects the node.  A tie
+    left behind outside the API is reported via ``PolicyAmbiguityError``.
+    """
+    node = get_node(conn, node_name)
+    candidates = _policy_candidates(conn)
+    matches = _matching_candidates(node, candidates)
+    if not matches:
+        return {
+            "node": node_name,
+            "matched": False,
+            "reason": "no-matching-policy",
+            "ambiguous_policies": [],
+        }
+    top = max(c["condition_count"] for c in matches)
+    top_matches = [c for c in matches if c["condition_count"] == top]
+    if len(top_matches) > 1:
+        names = sorted(c["name"] for c in top_matches)
+        raise PolicyAmbiguityError(
+            [{"node": node_name, "policies": names, "match_count": top}]
+        )
+    winner = top_matches[0]
+    return {
+        "node": node_name,
+        "matched": True,
+        "policy_name": winner["name"],
+        "spec": normalizer.spec_to_v2(winner["spec"]),
+        "match_count": top,
+        "matched_selector": winner["selector"],
+        "reason": None,
+        "ambiguous_policies": [],
+    }
+
+
+# --------------------------------------------------------------------------- #
 # Writes
 # --------------------------------------------------------------------------- #
 
@@ -93,8 +256,15 @@ def upsert_policy(
     *,
     expected_generation: Optional[int] = None,
     legacy_source: bool = False,
+    check_ambiguity: bool = True,
 ) -> dict[str, Any]:
-    """Create or update a policy.  Storage shape is always v2."""
+    """Create or update a policy.  Storage shape is always v2.
+
+    After the INSERT/UPDATE, *every* registered node is re-resolved (a raise
+    here rolls back the INSERT/UPDATE above as well).  Checking all nodes --
+    not only those selected by this policy -- also covers the case where the
+    previous winner stops matching and the remaining candidates now tie.
+    """
     if legacy_source and not db.legacy_write_allowed(conn):
         # Checked inside the write transaction: a request parsed before
         # decommission still sees the fresh flag when it commits.
@@ -129,6 +299,12 @@ def upsert_policy(
             "updated_at = ?, migrated_at = ? WHERE name = ?",
             (__dumps(spec_v2), now, migrated_at, name),
         )
+
+    # Every registered node is covered: the affected rows include the nodes
+    # this policy selects now, and a node whose previous winner stopped
+    # matching may now have a tie among the remaining candidates.
+    if check_ambiguity:
+        _assert_no_ambiguity(conn)
     return get_policy(conn, name)
 
 

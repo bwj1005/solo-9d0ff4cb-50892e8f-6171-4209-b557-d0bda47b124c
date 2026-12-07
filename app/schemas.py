@@ -128,3 +128,61 @@ class BatchResult(BaseModel):
     conflicts: list[str]
     remaining_legacy: int
     running: bool
+
+
+# --------------------------------------------------------------------------- #
+# Nodes: registry, label updates and effective-policy resolution
+# --------------------------------------------------------------------------- #
+
+class NodeCreate(BaseModel):
+    model_config = ALIAS
+
+    name: str = Field(min_length=1, max_length=128)
+    labels: dict[str, str] = Field(default_factory=dict)
+
+
+class NodeLabelsUpdate(BaseModel):
+    model_config = ALIAS
+
+    labels: dict[str, str] = Field(default_factory=dict)
+
+
+class NodeView(BaseModel):
+    model_config = ALIAS
+
+    name: str
+    labels: dict[str, str]
+    generation: int
+    created_at: str
+    updated_at: str
+
+
+class EffectivePolicy(BaseModel):
+    """Result of resolving one node name to its unique NodeDrainPolicy.
+
+    ``matched=false`` explicitly tells the drain controller that no policy
+    selects this node; ``spec`` is always the v2 shape when a match exists.
+    A tie is rejected at write time, so a stored policy set can never be
+    ambiguous; if a tie is nevertheless present (for example after a direct
+    DB edit), resolution answers with HTTP 409 + ``PolicyAmbiguity`` listing
+    the tied policy names instead of silently picking one.
+    """
+
+    model_config = ALIAS
+
+    node: str
+    matched: bool
+    policy_name: Optional[str] = None
+    spec: Optional[dict[str, Any]] = None
+    match_count: Optional[int] = None
+    matched_selector: Optional[dict[str, str]] = None
+    reason: Optional[str] = None
+    ambiguous_policies: list[str] = Field(default_factory=list)
+
+
+class AmbiguousNode(BaseModel):
+    model_config = ALIAS
+
+    node: str
+    policies: list[str]
+    match_count: int

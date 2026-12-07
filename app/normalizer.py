@@ -54,6 +54,26 @@ def project_v1(spec_v2: dict[str, Any]) -> dict[str, Any]:
     return projected
 
 
+def selector_of(spec: dict[str, Any]) -> dict[str, str]:
+    """Return the node selector of either a stored v1 or v2 spec."""
+    raw = spec.get("nodeSelector") if isinstance(spec, dict) else None
+    if not isinstance(raw, dict):
+        return {}
+    return {str(k): str(v) for k, v in raw.items()}
+
+
+def spec_to_v2(spec: dict[str, Any]) -> dict[str, Any]:
+    """Normalize a stored spec (v1 or v2 shape) to the v2 output shape."""
+    if is_legacy_spec(spec):
+        return normalize_any(spec)
+    return dict(spec)
+
+
+def selector_matches(selector: dict[str, str], labels: dict[str, str]) -> bool:
+    """Every label in the selector must be present on the node with the value."""
+    return all(labels.get(k) == v for k, v in selector.items())
+
+
 def seed_legacy_spec(cap: int, selector: dict[str, str] | None = None) -> dict[str, Any]:
     """Build an old-format raw spec (used by the seeding script)."""
     return {

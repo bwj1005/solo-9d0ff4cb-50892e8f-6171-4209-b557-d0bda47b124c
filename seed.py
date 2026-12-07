@@ -2,8 +2,13 @@
 
 Most samples are inserted in the *old* v1 shape (top-level waiting cap) and
 flagged is_legacy=1, mimicking policies written before the platform upgrade.
-One v2 policy is inserted to prove both shapes coexist.  Idempotent: existing
-names are left untouched unless --reset is given.
+One v2 policy is inserted to prove both shapes coexist.  A few nodes are
+registered with labels so the drain-controller demo can resolve an effective
+policy immediately (and show the explicit "no matching policy" answer).
+Idempotent: existing names are left untouched unless --reset is given.
+
+Policy selectors are deliberately non-conflicting (no two policies tie at the
+top selector-condition count for any seeded node).
 """
 from __future__ import annotations
 
@@ -23,6 +28,12 @@ SEED_LEGACY = [
 SEED_V2 = [
     ("drain-new-default", 180, {"pool": "default"}),
 ]
+SEED_NODES = [
+    ("node-edge-1", {"pool": "edge", "zone": "east"}),
+    ("node-gpu-1", {"pool": "gpu", "zone": "west"}),
+    ("node-batch-1", {"pool": "batch", "zone": "east"}),
+    ("node-critical-1", {"tier": "critical"}),
+]
 
 
 def main() -> None:
@@ -38,6 +49,7 @@ def main() -> None:
     with db.write_tx(args.db) as conn:
         if args.reset:
             conn.execute("DELETE FROM policies")
+            conn.execute("DELETE FROM nodes")
             conn.execute("DELETE FROM migration_runs")
             conn.execute("UPDATE migration_state SET running=0, last_name=NULL")
             db.set_feature_flag(conn, "legacy_write_allowed", True)
@@ -75,9 +87,25 @@ def main() -> None:
             )
             inserted.append(name)
 
+        nodes_inserted: list[str] = []
+        for name, labels in SEED_NODES:
+            exists = conn.execute(
+                "SELECT 1 FROM nodes WHERE name=?", (name,)
+            ).fetchone()
+            if exists:
+                continue
+            conn.execute(
+                "INSERT INTO nodes (name, labels_json, generation, created_at, "
+                "updated_at) VALUES (?, ?, 1, ?, ?)",
+                (name, json.dumps(labels, ensure_ascii=False, sort_keys=True),
+                 now, now),
+            )
+            nodes_inserted.append(name)
+
         legacy = repository_count_legacy(conn)
 
     print(f"inserted={len(inserted)} {inserted}")
+    print(f"nodes={len(nodes_inserted)} {nodes_inserted}")
     print(f"legacy_rows_remaining={legacy}")
 
 

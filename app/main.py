@@ -25,6 +25,10 @@ from app import db, normalizer, repository, worker
 from app.schemas import (
     BatchResult,
     DecommissionStatus,
+    EffectivePolicy,
+    NodeCreate,
+    NodeLabelsUpdate,
+    NodeView,
     PolicyEnvelopeV1,
     PolicyEnvelopeV2,
     PolicyView,
@@ -55,6 +59,8 @@ app = FastAPI(
         "旧版 v1 把等待上限 `maxWaitSeconds` 放在 spec 顶层；"
         "新版 v2 把它收进 `drainConfig`。迁移期两版均可读写，"
         "落库统一为 v2；分批后台改写、可重启续迁，旧入口停用后迟到的 v1 写入被拒绝。"
+        " 节点按名称登记后，用其标签解析唯一的生效 NodeDrainPolicy：选择器标签须全部匹配，"
+        "匹配项中条件最多的一条胜出；任何节点出现首位并列时整次写入回滚并列出并列策略。"
     ),
     version="1.0.0",
     lifespan=lifespan,
@@ -98,6 +104,42 @@ async def _legacy_remaining(_, exc: repository.LegacyPoliciesRemainingError):
             "detail": "仍存在旧格式策略，拒绝停用 v1 入口",
             "legacyPolicies": exc.names,
             "count": len(exc.names),
+        },
+    )
+
+
+@app.exception_handler(repository.NodeNotFoundError)
+async def _node_not_found(_, exc: repository.NodeNotFoundError):
+    return JSONResponse(status_code=404, content={"error": "NodeNotFound", "detail": str(exc)})
+
+
+@app.exception_handler(repository.NodeExistsError)
+async def _node_exists(_, exc: repository.NodeExistsError):
+    return JSONResponse(status_code=409, content={"error": "NodeExists", "detail": str(exc)})
+
+
+@app.exception_handler(repository.PolicyAmbiguityError)
+async def _policy_ambiguity(_, exc: repository.PolicyAmbiguityError):
+    """Reject the whole write and list every tied node with its tied policies."""
+    # Serialize with the camelCase aliases the rest of the API uses so the
+    # documented error body matches the OpenAPI examples.
+    ambiguous = [
+        {
+            "node": item["node"],
+            "policies": item["policies"],
+            "matchCount": item["match_count"],
+        }
+        for item in exc.nodes
+    ]
+    return JSONResponse(
+        status_code=409,
+        content={
+            "error": "PolicyAmbiguity",
+            "detail": (
+                "写入已整体回滚：存在节点同时被条件数最多的多个策略匹配（首位并列）"
+            ),
+            "ambiguousNodes": ambiguous,
+            "count": len(ambiguous),
         },
     )
 
@@ -206,6 +248,54 @@ def v1_put(
                 legacy_source=True,
             )
         )
+
+
+# --------------------------------------------------------------------------- #
+# Nodes: registration, label updates, effective policy resolution
+# --------------------------------------------------------------------------- #
+
+@app.post("/api/v2/nodes", response_model=NodeView, status_code=201,
+          tags=["节点与策略选择"])
+def node_create(body: NodeCreate) -> dict[str, Any]:
+    with db.write_tx() as conn:
+        return repository.create_node(conn, body.name, body.labels)
+
+
+@app.get("/api/v2/nodes", response_model=list[NodeView], tags=["节点与策略选择"])
+def node_list() -> list[dict[str, Any]]:
+    with db.read_tx() as conn:
+        return repository.list_nodes(conn)
+
+
+@app.get("/api/v2/nodes/{name}", response_model=NodeView, tags=["节点与策略选择"])
+def node_get(name: str) -> dict[str, Any]:
+    with db.read_tx() as conn:
+        return repository.get_node(conn, name)
+
+
+@app.put("/api/v2/nodes/{name}/labels", response_model=NodeView,
+         tags=["节点与策略选择"])
+def node_update_labels(name: str, body: NodeLabelsUpdate) -> dict[str, Any]:
+    """Replace the node's labels.
+
+    If the new labels make two policies tie at the highest condition count,
+    the update is rejected (409) and the node keeps its old labels.
+    """
+    with db.write_tx() as conn:
+        return repository.update_node_labels(conn, name, body.labels)
+
+
+@app.get("/api/v2/nodes/{name}/effective-policy", response_model=EffectivePolicy,
+         tags=["节点与策略选择"])
+def node_effective_policy(name: str) -> dict[str, Any]:
+    """Resolve this node to the unique policy whose selector matches it.
+
+    All selector entries must match; among matching policies the one with the
+    most selector conditions wins.  ``matched=false`` + ``reason`` is returned
+    when no policy selects the node.
+    """
+    with db.read_tx() as conn:
+        return repository.resolve_effective_policy(conn, name)
 
 
 # --------------------------------------------------------------------------- #

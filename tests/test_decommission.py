@@ -57,9 +57,15 @@ def test_decommission_succeeds_after_migration_and_blocks_late_v1(client):
     })
     assert r.status_code == 410
 
-    # v1 reads still work; v2 writes still work.
+    # v1 reads still work; v2 writes still work.  (Use a selector that no
+    # seeded policy duplicates, otherwise the new tie check would reject it.)
     assert client.get("/api/v1/nodedrainpolicies/drain-critical").status_code == 200
-    r = client.post("/api/v2/nodedrainpolicies", json=V2_POLICY)
+    fresh_v2 = {
+        **V2_POLICY,
+        "metadata": {"name": "p-v2-after-decommission"},
+        "spec": {**V2_POLICY["spec"], "nodeSelector": {"pool": "fresh"}},
+    }
+    r = client.post("/api/v2/nodedrainpolicies", json=fresh_v2)
     assert r.status_code == 201
 
 

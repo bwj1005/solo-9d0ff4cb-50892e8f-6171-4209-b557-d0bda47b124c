@@ -54,6 +54,14 @@ CREATE TABLE IF NOT EXISTS policies (
     migrated_at      TEXT
 );
 
+CREATE TABLE IF NOT EXISTS nodes (
+    name        TEXT PRIMARY KEY,
+    labels_json TEXT NOT NULL DEFAULT '{}',
+    generation  INTEGER NOT NULL DEFAULT 1,
+    created_at  TEXT NOT NULL,
+    updated_at  TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS migration_state (
     id         INTEGER PRIMARY KEY CHECK (id = 1),
     running    INTEGER NOT NULL DEFAULT 0,
@@ -134,6 +142,16 @@ def row_to_policy(row: sqlite3.Row) -> dict[str, Any]:
         "created_at": row["created_at"],
         "updated_at": row["updated_at"],
         "migrated_at": row["migrated_at"],
+    }
+
+
+def row_to_node(row: sqlite3.Row) -> dict[str, Any]:
+    return {
+        "name": row["name"],
+        "labels": json.loads(str(row["labels_json"])),
+        "generation": row["generation"],
+        "created_at": row["created_at"],
+        "updated_at": row["updated_at"],
     }
 
 
